@@ -1,10 +1,9 @@
 import { z } from 'zod';
+import { zodEnumOf } from './zod-enum';
 import { KYC_STATUS, KYC_TIER } from '../enums/kyc';
 import { USER_STATUS } from '../enums/admin';
 import { isoDateTimeSchema, minorUnitsSchema, phoneE164Schema, uuidV7Schema } from './primitives';
 
-const enumOf = <T extends Record<string, string>>(e: T) =>
-  z.enum(Object.values(e) as [string, ...string[]]);
 
 export const requestOtpRequestSchema = z.object({
   phoneE164: phoneE164Schema,
@@ -38,9 +37,9 @@ export const userProfileSchema = z.object({
   lastName: z.string().nullable(),
   dateOfBirth: z.string().date().nullable(),
   countryOfResidence: z.string().length(2),
-  kycTier: enumOf(KYC_TIER),
-  kycStatus: enumOf(KYC_STATUS),
-  status: enumOf(USER_STATUS),
+  kycTier: zodEnumOf(KYC_TIER),
+  kycStatus: zodEnumOf(KYC_STATUS),
+  status: zodEnumOf(USER_STATUS),
   hasPinSet: z.boolean(),
   /** Allowance gauge. A read cache on the server — never the basis of a
    *  ceiling decision, which is always recomputed under a lock. */

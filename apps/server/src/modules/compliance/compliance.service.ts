@@ -256,6 +256,22 @@ export class ComplianceService {
     });
   }
 
+  /**
+   * Releases the ceiling hold of a transfer that will never consume allowance.
+   *
+   * Exposed here rather than letting callers reach into CeilingService, so the
+   * compliance module stays the single boundary for allowance state - otherwise a
+   * caller can release a hold without the gate knowing.
+   */
+  async releaseCeilingHold(txId: string, tx: PrismaTx): Promise<void> {
+    await this.ceiling.release(txId, tx);
+  }
+
+  /** Converts a hold into settled consumption, at PAYIN_RESERVED. */
+  async settleCeilingHold(txId: string, tx: PrismaTx): Promise<void> {
+    await this.ceiling.settle(txId, tx);
+  }
+
   /** The allowance state for the mobile gauge and the admin user view. */
   async ceilingState(userId: string): Promise<CeilingState> {
     const user = await this.prisma.client.user.findUniqueOrThrow({

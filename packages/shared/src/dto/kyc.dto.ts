@@ -1,9 +1,8 @@
 import { z } from 'zod';
+import { zodEnumOf } from './zod-enum';
 import { DOC_REVIEW_STATUS, KYC_DOC_TYPE, KYC_STATUS, KYC_TIER } from '../enums/kyc';
 import { isoDateTimeSchema, uuidV7Schema } from './primitives';
 
-const enumOf = <T extends Record<string, string>>(e: T) =>
-  z.enum(Object.values(e) as [string, ...string[]]);
 
 /**
  * Document upload is a two-step flow: the client asks for a presigned URL, then
@@ -12,7 +11,7 @@ const enumOf = <T extends Record<string, string>>(e: T) =>
  * keeps only a storage key and a sha256.
  */
 export const requestUploadUrlRequestSchema = z.object({
-  type: enumOf(KYC_DOC_TYPE),
+  type: zodEnumOf(KYC_DOC_TYPE),
   mimeType: z.enum(['image/jpeg', 'image/png', 'image/heic', 'application/pdf']),
   sizeBytes: z.number().int().positive().max(15 * 1024 * 1024),
   /** Computed client-side; the server verifies it after the upload completes. */
@@ -34,8 +33,8 @@ export type ConfirmUploadRequest = z.infer<typeof confirmUploadRequestSchema>;
 
 export const kycDocumentSchema = z.object({
   id: uuidV7Schema,
-  type: enumOf(KYC_DOC_TYPE),
-  reviewStatus: enumOf(DOC_REVIEW_STATUS),
+  type: zodEnumOf(KYC_DOC_TYPE),
+  reviewStatus: zodEnumOf(DOC_REVIEW_STATUS),
   rejectionReason: z.string().nullable(),
   reviewedAt: isoDateTimeSchema.nullable(),
   createdAt: isoDateTimeSchema,
@@ -43,11 +42,11 @@ export const kycDocumentSchema = z.object({
 export type KycDocument = z.infer<typeof kycDocumentSchema>;
 
 export const kycStatusResponseSchema = z.object({
-  tier: enumOf(KYC_TIER),
-  status: enumOf(KYC_STATUS),
+  tier: zodEnumOf(KYC_TIER),
+  status: zodEnumOf(KYC_STATUS),
   documents: z.array(kycDocumentSchema),
   /** Which document types are still missing to reach the requested tier. */
-  missingDocumentTypes: z.array(enumOf(KYC_DOC_TYPE)),
+  missingDocumentTypes: z.array(zodEnumOf(KYC_DOC_TYPE)),
   canRequestTier2: z.boolean(),
 });
 export type KycStatusResponse = z.infer<typeof kycStatusResponseSchema>;

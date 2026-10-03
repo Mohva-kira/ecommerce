@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { zodEnumOf } from './zod-enum';
 import { PAYOUT_COUNTRY, PAYOUT_OPERATOR } from '../enums/corridor';
 import { TX_STATUS } from '../enums/transaction-status';
 import { stepUpAssertionSchema } from './auth.dto';
@@ -10,8 +11,6 @@ import {
   uuidV7Schema,
 } from './primitives';
 
-const enumOf = <T extends Record<string, string>>(e: T) =>
-  z.enum(Object.values(e) as [string, ...string[]]);
 
 /**
  * Transfer initiation. Requires the `Idempotency-Key` header (UUIDv7) and a
@@ -29,8 +28,8 @@ export const createTransferRequestSchema = z.object({
     .object({
       fullName: z.string().min(2).max(140),
       msisdnE164: msisdnSchema,
-      operator: enumOf(PAYOUT_OPERATOR),
-      country: enumOf(PAYOUT_COUNTRY),
+      operator: zodEnumOf(PAYOUT_OPERATOR),
+      country: zodEnumOf(PAYOUT_COUNTRY),
       saveToContacts: z.boolean().default(true),
     })
     .optional(),
@@ -73,7 +72,7 @@ export const transferSchema = z.object({
   id: uuidV7Schema,
   /** Human-facing reference printed on the receipt. */
   reference: z.string(),
-  status: enumOf(TX_STATUS),
+  status: zodEnumOf(TX_STATUS),
   statusChangedAt: isoDateTimeSchema,
   grossEurCents: minorUnitsSchema,
   feeEurCents: minorUnitsSchema,
@@ -85,8 +84,8 @@ export const transferSchema = z.object({
      *  rewrite what was actually sent. */
     fullName: z.string(),
     msisdnE164: msisdnSchema,
-    operator: enumOf(PAYOUT_OPERATOR),
-    country: enumOf(PAYOUT_COUNTRY),
+    operator: zodEnumOf(PAYOUT_OPERATOR),
+    country: zodEnumOf(PAYOUT_COUNTRY),
   }),
   /** Operator reference, available once the disbursement is accepted. */
   payOutRef: z.string().nullable(),
@@ -104,7 +103,7 @@ export const createTransferResponseSchema = z.object({
 export type CreateTransferResponse = z.infer<typeof createTransferResponseSchema>;
 
 export const listTransfersQuerySchema = paginationQuerySchema.extend({
-  status: enumOf(TX_STATUS).optional(),
+  status: zodEnumOf(TX_STATUS).optional(),
   from: isoDateTimeSchema.optional(),
   to: isoDateTimeSchema.optional(),
 });

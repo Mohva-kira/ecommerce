@@ -1,15 +1,14 @@
 import { z } from 'zod';
+import { zodEnumOf } from './zod-enum';
 import { PAYOUT_COUNTRY, PAYOUT_OPERATOR } from '../enums/corridor';
 import { isoDateTimeSchema, minorUnitsSchema, uuidV7Schema } from './primitives';
 
-const enumOf = <T extends Record<string, string>>(e: T) =>
-  z.enum(Object.values(e) as [string, ...string[]]);
 
 export const createQuoteRequestSchema = z.object({
   /** The sender always prices in EUR. XOF is derived, never the other way round. */
   amountEurCents: minorUnitsSchema,
-  country: enumOf(PAYOUT_COUNTRY),
-  operator: enumOf(PAYOUT_OPERATOR),
+  country: zodEnumOf(PAYOUT_COUNTRY),
+  operator: zodEnumOf(PAYOUT_OPERATOR),
 });
 export type CreateQuoteRequest = z.infer<typeof createQuoteRequestSchema>;
 
@@ -40,8 +39,8 @@ export const quoteSchema = z.object({
    */
   roundingResidualXofNumerator: z.string(),
   roundingResidualXofDenominator: z.string(),
-  country: enumOf(PAYOUT_COUNTRY),
-  operator: enumOf(PAYOUT_OPERATOR),
+  country: zodEnumOf(PAYOUT_COUNTRY),
+  operator: zodEnumOf(PAYOUT_OPERATOR),
   feeRuleVersion: z.number().int(),
   estimatedDeliverySeconds: z.number().int().positive(),
   expiresAt: isoDateTimeSchema,
@@ -51,8 +50,8 @@ export type Quote = z.infer<typeof quoteSchema>;
 
 /** Static corridor metadata the mobile app needs to render limits and pills. */
 export const corridorLimitsSchema = z.object({
-  country: enumOf(PAYOUT_COUNTRY),
-  operator: enumOf(PAYOUT_OPERATOR),
+  country: zodEnumOf(PAYOUT_COUNTRY),
+  operator: zodEnumOf(PAYOUT_OPERATOR),
   minEurCents: minorUnitsSchema,
   maxEurCents: minorUnitsSchema,
   /** Operator-side wallet limits, validated at quote time so a payout is not

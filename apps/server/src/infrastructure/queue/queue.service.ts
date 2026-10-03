@@ -133,6 +133,22 @@ export class QueueService {
     await this.add(QUEUE.COMPLIANCE_SCREENING, 'enrich', { txId }, jobIds.screening(txId));
   }
 
+  /**
+   * A provider that authorized synchronously, routed through the webhook queue anyway.
+   *
+   * There is exactly ONE code path that opens the payout phase, and it is driven by an
+   * event rather than by the HTTP request. Two entry points into phase 2 would be two
+   * places to get the 2PC ordering of invariant #2 wrong.
+   */
+  async enqueueSynchronousAuthorization(txId: string, intentRef: string): Promise<void> {
+    await this.add(
+      QUEUE.WEBHOOK_PROCESS,
+      'payin.authorized.synchronous',
+      { txId, intentRef },
+      `payin-auth-sync:${txId}`,
+    );
+  }
+
   async enqueueWebhookProcessing(webhookEventId: string): Promise<void> {
     await this.add(
       QUEUE.WEBHOOK_PROCESS,
