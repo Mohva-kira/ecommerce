@@ -32,10 +32,20 @@ des adapters fournisseurs stub deterministes.
   unifiee, DTOs zod (auth, devis, beneficiaire, transfert, KYC). 29 tests verts, lint et
   typecheck sans warning.
 
+- **Unit 03 — `apps/server` (code complet, partiellement verifie)** : schema Prisma + 7 migrations
+  (dont `admin_approvals`), grand livre immuable et journaux J1-J5, FSM a 20 etats, conformite
+  (verdict, plafond avec verrou consultatif, screening fail-closed), adapters Stripe / Orange Money /
+  stubs (etat dans Redis), files BullMQ + DLQ, API utilisateur `/v1`, API admin `/admin/v1` complete
+  (auth TOTP, KYC, AML, transactions + timeline, ledger, ops/DLQ, tresorerie, audit, administrateurs,
+  double controle par approbations), seed de dev. Typecheck, lint et 140 tests unitaires verts.
+  **Non encore execute** : tests d'integration et e2e (Docker indisponible au moment de la derniere
+  session) ; l'application n'a donc pas encore demarre contre une vraie base.
+- Les types de l'API admin vivent desormais dans `@corridor/shared` (`src/admin/`).
+
 ## In Progress
 
-- **Unit 03 — `apps/server`** : Prisma, immuabilite du grand livre, socle transverse,
-  machine a etats, ledger, modules metier, conformite, adapters, files BullMQ, API admin.
+- **Unit 03b — verification du serveur** : demarrer l'API et le worker contre Postgres/Redis,
+  tests d'integration (immuabilite du ledger, idempotence concurrente, plafond) et e2e des 5 criteres.
 - **Unit 04 — `apps/mobile`** : reconstruction conforme au design system Glassmorphic.
 - **Unit 05 — `apps/admin`** : back-office Vite + React + TanStack Router.
 
