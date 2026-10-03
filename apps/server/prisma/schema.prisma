@@ -1,0 +1,992 @@
+// Corridor Transfer — relational model.
+//
+// Rules this file is held to (CLAUDE.md non-negotiables, architecture.md invariants):
+//
+//  * EVERY monetary column is BigInt (Postgres BIGINT). `Int` overflows on
+//    cumulative XOF balances: XOF figures are ~656x larger than the EUR ones, so
+//    a float gauge or a monthly volume aggregate crosses 2^31 quickly.
+//  * Units are `eurCents` (ISO exponent 2) and `xofUnits` (exponent 0 — the franc
+//    CFA has NO subunit, so "xofCents" must never be invented).
+//  * All ids are app-generated UUIDv7 strings: time-sortable, so they index well
+//    and order chronologically without a sequence.
+//  * `ledger_entries`, `ledger_transactions` and `audit_logs` are append-only.
+//    That is enforced in three layers (statement-level triggers, revoked
+//    privileges on `app_runtime`, and a Prisma client extension) — see
+//    prisma/migrations/*_ledger_immutability.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("MIGRATION_DATABASE_URL")
+}
+
+// ===========================================================================
+// Enums — mirror @corridor/shared. The TypeScript side is the contract; these
+// exist so the database rejects an impossible value too.
+// ===========================================================================
+
+enum KycTier {
+  TIER_0
+  TIER_1
+  TIER_2
+}
+
+enum KycStatus {
+  NONE
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum KycDocType {
+  CNI
+  PASSPORT
+  RESIDENCE_PERMIT
+  SELFIE_LIVENESS
+  PROOF_OF_ADDRESS
+}
+
+enum DocReviewStatus {
+  UPLOADED
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum PayoutOperator {
+  ORANGE_MONEY
+  MTN_MOMO
+  WAVE
+  MOOV
+}
+
+enum PayoutCountry {
+  CI
+  SN
+  BF
+  ML
+  TG
+  BJ
+  NE
+  GW
+}
+
+enum Currency {
+  EUR
+  XOF
+}
+
+enum TxStatus {
+  DRAFT
+  COMPLIANCE_PENDING
+  COMPLIANCE_REJECTED
+  AWAITING_PAYIN_AUTH
+  PAYIN_RESERVED
+  PAYIN_FAILED
+  PAYOUT_QUEUED
+  PAYOUT_DISPATCHED
+  PAYOUT_CONFIRMED
+  PAYIN_CAPTURING
+  COMPLETED
+  PAYOUT_REJECTED
+  PAYIN_VOIDING
+  REVERSED
+  REFUND_PENDING
+  REFUNDED
+  PAYOUT_UNKNOWN
+  RECONCILIATION_REQUIRED
+  EXPIRED
+  CAPTURE_FAILED
+}
+
+enum ComplianceStatus {
+  NOT_CHECKED
+  CLEAR
+  UNDER_REVIEW
+  REJECTED
+}
+
+enum ScreeningType {
+  SENDER
+  BENEFICIARY
+}
+
+enum ScreeningDecision {
+  CLEAR
+  POTENTIAL_MATCH
+  CONFIRMED_MATCH
+  ERROR
+}
+
+enum ScreeningList {
+  UN
+  OFAC
+  EU_CFSP
+  BCEAO
+  INTERNAL_BLOCKLIST
+  PEP
+}
+
+enum ComplianceHoldStatus {
+  ACTIVE
+  SETTLED
+  RELEASED
+  EXPIRED
+}
+
+enum LedgerAccountCode {
+  PAYIN_AUTH_SUSPENSE
+  STRIPE_RECEIVABLE
+  BANK_EUR
+  USER_LIABILITY
+  FEE_REVENUE
+  FX_CLEARING
+  PSP_FEE_EXPENSE
+  PAYIN_WRITEOFF
+  PREFUND_FLOAT
+  PARTNER_RECEIVABLE
+  FX_ROUNDING
+  OPERATOR_FEE_EXPENSE
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  EXPENSE
+  CLEARING
+}
+
+enum LedgerDirection {
+  DEBIT
+  CREDIT
+}
+
+enum LedgerEntryType {
+  NORMAL
+  REVERSAL
+  ADJUSTMENT
+}
+
+enum LedgerTxKind {
+  PAYIN_RESERVE
+  PAYOUT_DISPATCH
+  PAYOUT_CONFIRM
+  PAYIN_CAPTURE
+  PAYIN_VOID
+  PAYOUT_REVERSE
+  REFUND
+  CAPTURE_WRITEOFF
+  FLOAT_TOPUP
+  STRIPE_SETTLEMENT
+  FX_ROUNDING_SWEEP
+  MANUAL_ADJUSTMENT
+}
+
+enum PayInProviderKind {
+  STRIPE_CARD
+  STRIPE_PISP
+  STUB
+}
+
+enum PayOutProviderKind {
+  ORANGE_MONEY_DIRECT
+  HUB2
+  BIZAO
+  STUB
+}
+
+enum WebhookSource {
+  STRIPE
+  ORANGE_MONEY
+  HUB2
+  BIZAO
+  STUB
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum IdemStatus {
+  IN_FLIGHT
+  COMPLETED
+  FAILED
+}
+
+enum AdminRole {
+  COMPLIANCE_ANALYST
+  COMPLIANCE_OFFICER
+  TREASURY_OPS
+  SUPPORT_AGENT
+  ADMIN_SUPER
+  READ_ONLY_AUDITOR
+}
+
+enum ComplianceWindow {
+  ROLLING_30D
+  CALENDAR_MONTH
+}
+
+enum ReconciliationRunKind {
+  PAYOUT_UNKNOWN_SWEEP
+  LEDGER_VS_PROVIDER
+  FLOAT_SNAPSHOT
+}
+
+enum ReconciliationRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+// ===========================================================================
+// Identity
+// ===========================================================================
+
+model User {
+  id                 String     @id
+  phoneE164          String     @unique @map("phone_e164")
+  email              String?    @unique
+  firstName          String?    @map("first_name")
+  lastName           String?    @map("last_name")
+  /// Stored as a date, not a timestamp: a birth date has no time zone.
+  dateOfBirth        DateTime?  @map("date_of_birth") @db.Date
+  countryOfResidence String     @default("FR") @map("country_of_residence") @db.Char(2)
+  status             UserStatus @default(ACTIVE)
+  kycTier            KycTier    @default(TIER_0) @map("kyc_tier")
+  kycStatus          KycStatus  @default(NONE) @map("kyc_status")
+
+  /// argon2id hash of the 4-digit fallback PIN. Never the PIN.
+  pinHash           String?   @map("pin_hash")
+  pinFailedAttempts Int       @default(0) @map("pin_failed_attempts")
+  pinLockedUntil    DateTime? @map("pin_locked_until")
+
+  /// Allowance gauge for the mobile UI ONLY. A ceiling authorization decision is
+  /// always recomputed with an authoritative SQL sum under an advisory lock; this
+  /// cache must never be read for a decision. `cumulRecomputedAt` exists so
+  /// staleness is detectable rather than invisible.
+  cumulXofUnits     BigInt    @default(0) @map("cumul_xof_units")
+  cumulRecomputedAt DateTime? @map("cumul_recomputed_at")
+
+  /// RGPD: set when an erasure request is honoured. AML evidence is retained
+  /// pseudonymised under `legalHold` — erasing screening proof would itself be a
+  /// regulatory breach (progress-tracker.md Open Question 5).
+  legalHold       Boolean   @default(false) @map("legal_hold")
+  legalHoldReason String?   @map("legal_hold_reason")
+  erasedAt        DateTime? @map("erased_at")
+  isBlocked       Boolean   @default(false) @map("is_blocked")
+  blockedReason   String?   @map("blocked_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  refreshTokens   RefreshToken[]
+  otpChallenges   OtpChallenge[]
+  stepUpNonces    StepUpNonce[]
+  kycDocuments    KycDocument[]
+  beneficiaries   Beneficiary[]
+  transactions    Transaction[]
+  quotes          Quote[]
+  complianceHolds ComplianceHold[]
+  screenings      AmlScreening[]
+  devices         UserDevice[]
+
+  @@index([status, kycTier])
+  @@map("users")
+}
+
+model UserDevice {
+  id         String    @id
+  userId     String    @map("user_id")
+  deviceId   String    @map("device_id")
+  label      String?
+  platform   String?
+  lastSeenAt DateTime  @default(now()) @map("last_seen_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceId])
+  @@map("user_devices")
+}
+
+model RefreshToken {
+  id        String    @id
+  userId    String    @map("user_id")
+  /// sha256 of the token. A database dump must not yield usable sessions.
+  tokenHash String    @unique @map("token_hash")
+  deviceId  String    @map("device_id")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  /// Set when this token was rotated, pointing at its successor: a replay of a
+  /// rotated token signals theft and revokes the whole chain.
+  rotatedTo String?   @map("rotated_to")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@map("refresh_tokens")
+}
+
+model OtpChallenge {
+  id          String    @id
+  userId      String?   @map("user_id")
+  phoneE164   String    @map("phone_e164")
+  /// argon2id hash of the code, never the code itself.
+  codeHash    String    @map("code_hash")
+  deviceId    String    @map("device_id")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  expiresAt   DateTime  @map("expires_at")
+  consumedAt  DateTime? @map("consumed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([phoneE164, createdAt])
+  @@map("otp_challenges")
+}
+
+model StepUpNonce {
+  id         String    @id
+  userId     String    @map("user_id")
+  nonce      String    @unique
+  deviceId   String    @map("device_id")
+  /// What the nonce authorizes, e.g. "transfer:create". A nonce minted for one
+  /// operation cannot be spent on another.
+  purpose    String
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@map("step_up_nonces")
+}
+
+model KycDocument {
+  id           String          @id
+  userId       String          @map("user_id")
+  type         KycDocType
+  reviewStatus DocReviewStatus @default(UPLOADED) @map("review_status")
+
+  /// Object-storage coordinates + integrity proof. The BYTES ARE NEVER STORED IN
+  /// POSTGRES (architecture.md storage model): a database dump must not be a
+  /// bundle of identity documents.
+  storageKey String    @map("storage_key")
+  sha256     String
+  mimeType   String    @map("mime_type")
+  sizeBytes  BigInt    @map("size_bytes")
+  uploadedAt DateTime? @map("uploaded_at")
+
+  reviewedByAdminId String?   @map("reviewed_by_admin_id")
+  reviewedAt        DateTime? @map("reviewed_at")
+  rejectionReason   String?   @map("rejection_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Drives the admin review queue: oldest pending document first.
+  @@index([reviewStatus, createdAt])
+  @@index([userId, type])
+  @@map("kyc_documents")
+}
+
+model Beneficiary {
+  id            String         @id
+  ownerId       String         @map("owner_id")
+  fullName      String         @map("full_name")
+  msisdnE164    String         @map("msisdn_e164")
+  operator      PayoutOperator
+  country       PayoutCountry
+  nickname      String?
+  lastUsedAt    DateTime?      @map("last_used_at")
+  useCount      Int            @default(0) @map("use_count")
+  isBlocked     Boolean        @default(false) @map("is_blocked")
+  blockedReason String?        @map("blocked_reason")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+
+  owner        User          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  transactions Transaction[]
+
+  /// One contact row per (owner, number, operator): re-adding the same recipient
+  /// updates it rather than fragmenting the history.
+  @@unique([ownerId, msisdnE164, operator])
+  @@index([ownerId, lastUsedAt(sort: Desc)])
+  @@map("beneficiaries")
+}
+
+// ===========================================================================
+// Pricing
+// ===========================================================================
+
+model FeeRule {
+  id               String          @id
+  /// Monotonic version. A quote records the version it was priced with, so a
+  /// fee change between quote and confirmation is detectable.
+  version          Int
+  country          PayoutCountry?
+  operator         PayoutOperator?
+  /// Inclusive lower bound / exclusive upper bound of the gross amount band.
+  minEurCents      BigInt          @map("min_eur_cents")
+  maxEurCents      BigInt?         @map("max_eur_cents")
+  fixedFeeEurCents BigInt          @default(0) @map("fixed_fee_eur_cents")
+  /// Percentage expressed in basis points as an integer: 150 = 1.50%. Never a
+  /// float (code-standards.md).
+  percentBps       Int             @default(0) @map("percent_bps")
+  minFeeEurCents   BigInt          @default(0) @map("min_fee_eur_cents")
+  maxFeeEurCents   BigInt?         @map("max_fee_eur_cents")
+  active           Boolean         @default(true)
+  effectiveFrom    DateTime        @default(now()) @map("effective_from")
+  effectiveTo      DateTime?       @map("effective_to")
+  createdAt        DateTime        @default(now()) @map("created_at")
+
+  @@index([active, country, operator, minEurCents])
+  @@map("fee_rules")
+}
+
+model PayoutLimit {
+  id                       String         @id
+  country                  PayoutCountry
+  operator                 PayoutOperator
+  minPayoutXofUnits        BigInt         @map("min_payout_xof_units")
+  maxPayoutXofUnits        BigInt         @map("max_payout_xof_units")
+  /// Operator cash-in fee, charged to us in XOF. Modelled so a payout is not
+  /// rejected for being out of bounds *after* the card was authorized
+  /// (progress-tracker.md Open Question 13).
+  operatorFeeXofUnits      BigInt         @default(0) @map("operator_fee_xof_units")
+  estimatedDeliverySeconds Int            @default(30) @map("estimated_delivery_seconds")
+  active                   Boolean        @default(true)
+  createdAt                DateTime       @default(now()) @map("created_at")
+  updatedAt                DateTime       @updatedAt @map("updated_at")
+
+  @@unique([country, operator])
+  @@map("payout_limits")
+}
+
+model Quote {
+  id                       String         @id
+  userId                   String         @map("user_id")
+  grossEurCents            BigInt         @map("gross_eur_cents")
+  feeEurCents              BigInt         @map("fee_eur_cents")
+  principalEurCents        BigInt         @map("principal_eur_cents")
+  payoutXofUnits           BigInt         @map("payout_xof_units")
+  /// The parity as an exact rational, persisted per quote. Replaying an audit
+  /// must not depend on a constant that could be changed later.
+  parityNum                BigInt         @map("parity_num")
+  parityDen                BigInt         @map("parity_den")
+  /// Sub-franc residual dropped by flooring, as an exact rational.
+  residualNum              BigInt         @map("residual_num")
+  residualDen              BigInt         @map("residual_den")
+  country                  PayoutCountry
+  operator                 PayoutOperator
+  feeRuleVersion           Int            @map("fee_rule_version")
+  estimatedDeliverySeconds Int            @map("estimated_delivery_seconds")
+  expiresAt                DateTime       @map("expires_at")
+  consumedAt               DateTime?      @map("consumed_at")
+  consumedByTxId           String?        @unique @map("consumed_by_tx_id")
+  createdAt                DateTime       @default(now()) @map("created_at")
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transactions Transaction[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("quotes")
+}
+
+// ===========================================================================
+// Transaction
+// ===========================================================================
+
+model Transaction {
+  id            String  @id
+  /// Human-facing reference printed on the receipt.
+  reference     String  @unique
+  senderId      String  @map("sender_id")
+  beneficiaryId String? @map("beneficiary_id")
+  quoteId       String  @map("quote_id")
+
+  status          TxStatus @default(DRAFT)
+  statusChangedAt DateTime @default(now()) @map("status_changed_at")
+  /// Optimistic concurrency token for the FSM. Every transition is a conditional
+  /// UPDATE on (id, status, fsm_version); 0 rows affected means another driver
+  /// already moved this transaction, and the losing job no-ops instead of
+  /// re-applying a stale decision.
+  fsmVersion      Int      @default(0) @map("fsm_version")
+
+  /// Scoped by sender via @@unique below, so one user's key can never collide
+  /// with another's.
+  idempotencyKey String @map("idempotency_key")
+
+  /// Regulatory snapshot: a later edit of the contact must NOT rewrite what was
+  /// actually sent. `{ fullName, msisdnE164, operator, country }`.
+  beneficiarySnapshot Json @map("beneficiary_snapshot")
+
+  grossEurCents     BigInt @map("gross_eur_cents")
+  feeEurCents       BigInt @map("fee_eur_cents")
+  principalEurCents BigInt @map("principal_eur_cents")
+  payoutXofUnits    BigInt @map("payout_xof_units")
+  /// Parity persisted per row so an audit can replay the arithmetic exactly.
+  parityNum         BigInt @map("parity_num")
+  parityDen         BigInt @map("parity_den")
+
+  // --- Pay-in (phase 1 of the 2PC) ----------------------------------------
+  payInProvider      PayInProviderKind @map("payin_provider")
+  /// Sparse unique: many DRAFT rows have none, but one intent maps to one tx.
+  payInIntentRef     String?           @unique @map("payin_intent_ref")
+  payInChargeRef     String?           @map("payin_charge_ref")
+  payInRefundRef     String?           @map("payin_refund_ref")
+  payInAuthorizedAt  DateTime?         @map("payin_authorized_at")
+  payInCapturedAt    DateTime?         @map("payin_captured_at")
+  payInVoidedAt      DateTime?         @map("payin_voided_at")
+  payInRefundedAt    DateTime?         @map("payin_refunded_at")
+  /// Card authorizations expire (~7 days). The maintenance queue sweeps past
+  /// this toward EXPIRED rather than leaving an uncapturable reservation.
+  payInAuthExpiresAt DateTime?         @map("payin_auth_expires_at")
+
+  // --- Pay-out (phase 2) ---------------------------------------------------
+  payOutProvider          PayOutProviderKind? @map("payout_provider")
+  payOutRef               String?             @unique @map("payout_ref")
+  /// OUR stable idempotency key sent TO the operator, generated before the first
+  /// dispatch attempt and reused on every retry. This is what lets a retry after
+  /// a timeout be recognised by the operator as the same order instead of a
+  /// second disbursement.
+  payOutProviderRequestId String?             @unique @map("payout_provider_request_id")
+  payOutDispatchedAt      DateTime?           @map("payout_dispatched_at")
+  payOutConfirmedAt       DateTime?           @map("payout_confirmed_at")
+  payOutRejectedAt        DateTime?           @map("payout_rejected_at")
+  payOutPollAttempts      Int                 @default(0) @map("payout_poll_attempts")
+
+  failureCode    String? @map("failure_code")
+  failureMessage String? @map("failure_message")
+
+  // --- Compliance ----------------------------------------------------------
+  complianceStatus      ComplianceStatus @default(NOT_CHECKED) @map("compliance_status")
+  complianceCheckedAt   DateTime?        @map("compliance_checked_at")
+  /// Set the moment the transfer starts consuming the BCEAO allowance (at
+  /// PAYIN_RESERVED). The authoritative ceiling sum filters on this column, not
+  /// on createdAt: a transfer that never reserved never consumed allowance.
+  countsTowardCeilingAt DateTime?        @map("counts_toward_ceiling_at")
+
+  // --- Reconciliation ------------------------------------------------------
+  reconciledAt         DateTime? @map("reconciled_at")
+  reconciliationNote   String?   @map("reconciliation_note")
+  reconciledByAdminId  String?   @map("reconciled_by_admin_id")
+  lastProviderStatus   String?   @map("last_provider_status")
+  lastProviderPolledAt DateTime? @map("last_provider_polled_at")
+
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  completedAt DateTime? @map("completed_at")
+
+  sender      User         @relation(fields: [senderId], references: [id], onDelete: Restrict)
+  beneficiary Beneficiary? @relation(fields: [beneficiaryId], references: [id], onDelete: SetNull)
+  quote       Quote        @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+
+  ledgerTransactions LedgerTransaction[]
+  screenings         AmlScreening[]
+  holds              ComplianceHold[]
+  statusHistory      TransactionStatusHistory[]
+  roundingAccruals   FxRoundingAccrual[]
+
+  /// One transfer per (sender, idempotency key). This is invariant #1 at the
+  /// storage layer: a replayed POST cannot create a second transaction even if
+  /// Redis lost the key.
+  @@unique([senderId, idempotencyKey])
+  @@index([senderId, createdAt(sort: Desc)])
+  @@index([status, statusChangedAt])
+  @@index([senderId, countsTowardCeilingAt])
+  @@index([reference])
+  @@map("transactions")
+}
+
+/// Append-only status trail, for the admin timeline. Not covered by the ledger
+/// immutability trigger (it is a derived view of the FSM, not accounting), but
+/// only ever inserted.
+model TransactionStatusHistory {
+  id         String    @id
+  txId       String    @map("tx_id")
+  fromStatus TxStatus? @map("from_status")
+  toStatus   TxStatus  @map("to_status")
+  fsmVersion Int       @map("fsm_version")
+  /// Which driver owned this edge: HTTP, WORKER or WEBHOOK.
+  driver     String
+  reason     String?
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  transaction Transaction @relation(fields: [txId], references: [id], onDelete: Cascade)
+
+  @@index([txId, createdAt])
+  @@map("transaction_status_history")
+}
+
+// ===========================================================================
+// Ledger — append-only (invariant #3)
+// ===========================================================================
+
+model LedgerAccount {
+  id            String            @id
+  code          LedgerAccountCode
+  currency      Currency
+  type          LedgerAccountType
+  /// USER_LIABILITY is held per user. `subjectKey` is the non-null projection of
+  /// `subjectUserId` ("GLOBAL" when there is none), because a Postgres UNIQUE
+  /// treats every NULL as distinct and would therefore allow duplicate global
+  /// accounts.
+  subjectUserId String?           @map("subject_user_id")
+  subjectKey    String            @default("GLOBAL") @map("subject_key")
+  /// Which direction increases this account. Used to present balances with the
+  /// sign an accountant expects.
+  normalBalance LedgerDirection   @map("normal_balance")
+  label         String
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  entries LedgerEntry[]
+
+  @@unique([code, currency, subjectKey])
+  @@index([currency, code])
+  @@map("ledger_accounts")
+}
+
+/// Journal header. One row per money-moving transition.
+model LedgerTransaction {
+  id                 String       @id
+  txId               String?      @map("tx_id")
+  kind               LedgerTxKind
+  /// Set on a reversal, pointing at the journal it compensates. Invariant #3
+  /// forbids editing the original, so a reversal is a new linked journal.
+  reversesLedgerTxId String?      @map("reverses_ledger_tx_id")
+  description        String?
+  /// Free-form provenance (provider refs, admin id, job id) for audit replay.
+  metadata           Json?
+  postedAt           DateTime     @default(now()) @map("posted_at")
+  createdAt          DateTime     @default(now()) @map("created_at")
+
+  transaction Transaction?        @relation(fields: [txId], references: [id], onDelete: Restrict)
+  entries     LedgerEntry[]
+  reverses    LedgerTransaction?  @relation("Reversal", fields: [reversesLedgerTxId], references: [id], onDelete: Restrict)
+  reversedBy  LedgerTransaction[] @relation("Reversal")
+
+  /// THE idempotency constraint of the money path. `(txId, kind)` unique means a
+  /// replayed worker physically cannot double-post a journal, independently of
+  /// BullMQ dedupe or Redis availability.
+  @@unique([txId, kind])
+  @@index([kind, postedAt])
+  @@map("ledger_transactions")
+}
+
+/// Journal line. `amount` is ALWAYS positive; the sign lives in `direction`.
+/// A signed amount invites a bug where two negatives "balance".
+model LedgerEntry {
+  id                  String          @id
+  ledgerTransactionId String          @map("ledger_transaction_id")
+  accountId           String          @map("account_id")
+  direction           LedgerDirection
+  amount              BigInt
+  currency            Currency
+  entryType           LedgerEntryType @default(NORMAL) @map("entry_type")
+  /// Denormalised for the per-user liability query without a join.
+  subjectUserId       String?         @map("subject_user_id")
+  memo                String?
+  createdAt           DateTime        @default(now()) @map("created_at")
+
+  ledgerTransaction LedgerTransaction @relation(fields: [ledgerTransactionId], references: [id], onDelete: Restrict)
+  account           LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([accountId, createdAt])
+  @@index([ledgerTransactionId])
+  @@index([subjectUserId, currency])
+  @@map("ledger_entries")
+}
+
+/// The sub-franc residual dropped by flooring, kept as an exact rational so the
+/// FX bridge is provably exact rather than "within tolerance". Whole francs are
+/// swept daily into FX_ROUNDING revenue; the remainder carries forward.
+model FxRoundingAccrual {
+  id              String    @id
+  txId            String?   @map("tx_id")
+  numerator       BigInt
+  denominator     BigInt
+  sweptAt         DateTime? @map("swept_at")
+  sweptLedgerTxId String?   @map("swept_ledger_tx_id")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  transaction Transaction? @relation(fields: [txId], references: [id], onDelete: SetNull)
+
+  @@index([sweptAt])
+  @@map("fx_rounding_accruals")
+}
+
+// ===========================================================================
+// Idempotency (invariant #1)
+// ===========================================================================
+
+model IdempotencyRecord {
+  id             String     @id
+  /// Scope is the logical operation ("transfer:create"), so the same UUID used on
+  /// two different endpoints is two different records.
+  scope          String
+  /// `userId:headerKey` — the key is scoped by the authenticated user, which is
+  /// why the guard runs AFTER JwtAuthGuard.
+  key            String
+  status         IdemStatus @default(IN_FLIGHT)
+  /// Canonical (JCS-style) hash of method + path + body. Same key, different
+  /// request => 422 IDEMPOTENCY_KEY_REUSE rather than a wrong replay.
+  requestHash    String     @map("request_hash")
+  responseStatus Int?       @map("response_status")
+  /// The exact response body, replayed byte-for-byte.
+  responseBody   Json?      @map("response_body")
+  resourceId     String?    @map("resource_id")
+  /// IN_FLIGHT records expire in 24h so a crashed worker self-heals; COMPLETED
+  /// records live 7 days.
+  expiresAt      DateTime   @map("expires_at")
+  createdAt      DateTime   @default(now()) @map("created_at")
+  completedAt    DateTime?  @map("completed_at")
+
+  @@unique([scope, key])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+// ===========================================================================
+// Compliance
+// ===========================================================================
+
+model AmlScreening {
+  id                String            @id
+  txId              String?           @map("tx_id")
+  userId            String?           @map("user_id")
+  type              ScreeningType
+  /// The name actually screened, normalised the same way as the replica.
+  subjectName       String            @map("subject_name")
+  subjectMsisdn     String?           @map("subject_msisdn")
+  decision          ScreeningDecision
+  /// Match score in basis points (0..10000) — an integer, not a float.
+  scoreBps          Int               @default(0) @map("score_bps")
+  listsHit          ScreeningList[]   @map("lists_hit")
+  matchedEntryIds   String[]          @map("matched_entry_ids")
+  /// Which replica snapshot produced this decision, so a historic decision is
+  /// reproducible.
+  listVersion       String?           @map("list_version")
+  /// True for the synchronous gating check, false for the async enrichment pass
+  /// (which may only downgrade a transaction, never unblock one).
+  isGating          Boolean           @default(true) @map("is_gating")
+  provider          String?
+  rawResponse       Json?             @map("raw_response")
+  reviewedByAdminId String?           @map("reviewed_by_admin_id")
+  reviewedAt        DateTime?         @map("reviewed_at")
+  reviewDecision    String?           @map("review_decision")
+  reviewNote        String?           @map("review_note")
+  createdAt         DateTime          @default(now()) @map("created_at")
+
+  transaction Transaction? @relation(fields: [txId], references: [id], onDelete: SetNull)
+  user        User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([decision, createdAt(sort: Desc)])
+  @@index([txId])
+  @@map("aml_screenings")
+}
+
+/// Local replica of the sanctions lists. The gating check runs against this, not
+/// against a remote API: invariant #4 requires screening to precede any debit,
+/// and a p99 of 20ms is not achievable over someone else's network.
+model SanctionsListEntry {
+  id             String        @id
+  list           ScreeningList
+  externalId     String        @map("external_id")
+  fullName       String        @map("full_name")
+  /// Uppercased, accent-stripped, punctuation-collapsed. The trigram GIN index
+  /// is built on this column.
+  normalizedName String        @map("normalized_name")
+  aliases        String[]
+  dateOfBirth    String?       @map("date_of_birth")
+  nationalities  String[]
+  listVersion    String        @map("list_version")
+  program        String?
+  remarks        String?
+  fetchedAt      DateTime      @default(now()) @map("fetched_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  @@unique([list, externalId])
+  @@index([list, listVersion])
+  @@map("sanctions_list_entries")
+}
+
+/// Reserves ceiling allowance for an in-flight transfer. Without this, two
+/// parallel 199 000 XOF requests both see a 0 cumul and both pass.
+model ComplianceHold {
+  id          String               @id
+  userId      String               @map("user_id")
+  txId        String?              @unique @map("tx_id")
+  xofUnits    BigInt               @map("xof_units")
+  status      ComplianceHoldStatus @default(ACTIVE)
+  window      ComplianceWindow
+  windowStart DateTime             @map("window_start")
+  windowEnd   DateTime             @map("window_end")
+  expiresAt   DateTime             @map("expires_at")
+  releasedAt  DateTime?            @map("released_at")
+  settledAt   DateTime?            @map("settled_at")
+  createdAt   DateTime             @default(now()) @map("created_at")
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transaction Transaction? @relation(fields: [txId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status, windowStart])
+  @@index([status, expiresAt])
+  @@map("compliance_holds")
+}
+
+// ===========================================================================
+// Audit — append-only (invariant #3 layer)
+// ===========================================================================
+
+model AuditLog {
+  id         String   @id
+  /// "user" | "admin" | "system"
+  actorType  String   @map("actor_type")
+  actorId    String?  @map("actor_id")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  /// Never raw document bytes, never a PAN, never a secret.
+  payload    Json?
+  ipAddress  String?  @map("ip_address")
+  userAgent  String?  @map("user_agent")
+  requestId  String?  @map("request_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorType, actorId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+// ===========================================================================
+// Admin identity — a separate referential from User, signed with a different key
+// ===========================================================================
+
+model AdminUser {
+  id             String      @id
+  email          String      @unique
+  passwordHash   String      @map("password_hash")
+  fullName       String      @map("full_name")
+  roles          AdminRole[]
+  /// TOTP is mandatory (architecture.md). The secret is stored encrypted.
+  totpSecretEnc  String?     @map("totp_secret_enc")
+  totpEnrolledAt DateTime?   @map("totp_enrolled_at")
+  disabledAt     DateTime?   @map("disabled_at")
+  failedAttempts Int         @default(0) @map("failed_attempts")
+  lockedUntil    DateTime?   @map("locked_until")
+  lastLoginAt    DateTime?   @map("last_login_at")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  sessions AdminSession[]
+
+  @@map("admin_users")
+}
+
+model AdminSession {
+  id                 String    @id
+  adminUserId        String    @map("admin_user_id")
+  /// sha256 of the refresh token carried in the httpOnly cookie.
+  refreshTokenHash   String    @unique @map("refresh_token_hash")
+  /// 15-minute idle timeout: the session dies on inactivity, not only on expiry.
+  lastSeenAt         DateTime  @default(now()) @map("last_seen_at")
+  idleTimeoutSeconds Int       @default(900) @map("idle_timeout_seconds")
+  expiresAt          DateTime  @map("expires_at")
+  revokedAt          DateTime? @map("revoked_at")
+  ipAddress          String?   @map("ip_address")
+  userAgent          String?   @map("user_agent")
+  createdAt          DateTime  @default(now()) @map("created_at")
+
+  adminUser AdminUser @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
+
+  @@index([adminUserId, expiresAt])
+  @@map("admin_sessions")
+}
+
+// ===========================================================================
+// Webhooks, reconciliation, treasury
+// ===========================================================================
+
+model WebhookEvent {
+  id              String        @id
+  source          WebhookSource
+  /// The provider's own event id. `(source, providerEventId)` unique is what makes
+  /// a redelivered webhook a no-op: INSERT ... ON CONFLICT DO NOTHING, and a 0-row
+  /// result means "already seen", answered with an immediate 200.
+  providerEventId String        @map("provider_event_id")
+  eventType       String        @map("event_type")
+  txId            String?       @map("tx_id")
+  status          WebhookStatus @default(RECEIVED)
+  /// Raw body, retained for signature re-verification and dispute evidence.
+  payload         Json
+  headers         Json?
+  signatureValid  Boolean       @default(false) @map("signature_valid")
+  processedAt     DateTime?     @map("processed_at")
+  attempts        Int           @default(0)
+  lastError       String?       @map("last_error")
+  receivedAt      DateTime      @default(now()) @map("received_at")
+
+  @@unique([source, providerEventId])
+  @@index([status, receivedAt])
+  @@index([txId])
+  @@map("webhook_events")
+}
+
+model ReconciliationRun {
+  id            String                  @id
+  kind          ReconciliationRunKind
+  status        ReconciliationRunStatus @default(RUNNING)
+  startedAt     DateTime                @default(now()) @map("started_at")
+  finishedAt    DateTime?               @map("finished_at")
+  scanned       Int                     @default(0)
+  resolved      Int                     @default(0)
+  discrepancies Int                     @default(0)
+  /// Per-run detail: which transactions moved and why.
+  report        Json?
+  error         String?
+
+  @@index([kind, startedAt(sort: Desc)])
+  @@map("reconciliation_runs")
+}
+
+/// Point-in-time float reading. Keeping the provider figure and the ledger figure
+/// side by side is what makes the delta — and the days of cover — meaningful.
+model FloatSnapshot {
+  id                     String             @id
+  provider               PayOutProviderKind
+  providerXofUnits       BigInt             @map("provider_xof_units")
+  ledgerXofUnits         BigInt             @map("ledger_xof_units")
+  deltaXofUnits          BigInt             @map("delta_xof_units")
+  /// Rolling 7-day disbursement rate, used for days-of-cover.
+  burnRateXofUnitsPerDay BigInt             @default(0) @map("burn_rate_xof_units_per_day")
+  asOf                   DateTime           @map("as_of")
+  createdAt              DateTime           @default(now()) @map("created_at")
+
+  @@index([provider, asOf(sort: Desc)])
+  @@map("float_snapshots")
+}

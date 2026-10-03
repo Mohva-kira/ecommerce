@@ -1,0 +1,6 @@
+dist
+.tsbuildinfo-build
+*.tsbuildinfo
+playwright-report
+test-results
+.turbo

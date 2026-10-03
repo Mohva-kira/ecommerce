@@ -1,0 +1,67 @@
+# Local development infrastructure for Corridor Transfer.
+# Postgres 16 + Redis 7, per context/architecture.md.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: corridor-postgres
+    restart: unless-stopped
+    environment:
+      # `postgres` is the superuser used only by prisma migrate / role bootstrap.
+      # The application connects as `app_runtime`, created in the ledger-immutability
+      # migration, which has no UPDATE/DELETE on the append-only tables.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: corridor
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d corridor"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: corridor-redis
+    restart: unless-stopped
+    # appendonly keeps idempotency keys across a container restart in dev.
+    # Postgres remains the source of truth either way (see architecture invariant #1).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    # Object storage for KYC documents. Bytes never land in Postgres
+    # (architecture.md storage model); the DB keeps only `storageKey`.
+    image: minio/minio:latest
+    container_name: corridor-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: corridor
+      MINIO_ROOT_PASSWORD: corridor-dev-secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:

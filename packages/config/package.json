@@ -1,0 +1,20 @@
+{
+  "name": "@corridor/config",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared TypeScript, ESLint and Prettier configuration for the Corridor Transfer monorepo",
+  "files": ["tsconfig.base.json", "tsconfig.node.json", "tsconfig.react.json", "eslint.base.cjs", "prettier.cjs"],
+  "exports": {
+    "./tsconfig.base.json": "./tsconfig.base.json",
+    "./tsconfig.node.json": "./tsconfig.node.json",
+    "./tsconfig.react.json": "./tsconfig.react.json",
+    "./eslint.base.cjs": "./eslint.base.cjs",
+    "./prettier": "./prettier.cjs"
+  },
+  "scripts": {
+    "lint": "echo \"@corridor/config: nothing to lint\"",
+    "typecheck": "echo \"@corridor/config: nothing to typecheck\"",
+    "test": "echo \"@corridor/config: no tests\"",
+    "build": "echo \"@corridor/config: nothing to build\""
+  }
+}

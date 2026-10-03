@@ -1,0 +1,79 @@
+{
+  "expo": {
+    "name": "Corridor Transfer",
+    "slug": "corridor-transfer",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/icon.png",
+    "scheme": "corridortransfer",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": false,
+    "backgroundColor": "#0B0F19",
+    "primaryColor": "#FF6600",
+    "assetBundlePatterns": ["**/*"],
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.corridortransfer.app",
+      "config": { "usesNonExemptEncryption": false },
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "Corridor Transfer utilise Face ID pour autoriser vos transferts d'argent.",
+        "NSCameraUsageDescription": "Corridor Transfer a besoin de l'appareil photo pour photographier votre piece d'identite et realiser votre selfie de verification.",
+        "NSPhotoLibraryUsageDescription": "Corridor Transfer a besoin d'acceder a vos photos pour importer votre piece d'identite.",
+        "NSPhotoLibraryAddUsageDescription": "Corridor Transfer enregistre une copie de votre recu de transfert dans vos photos."
+      }
+    },
+    "android": {
+      "package": "com.corridortransfer.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/adaptive-icon.png",
+        "backgroundColor": "#0B0F19"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "favicon": "./assets/images/icon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Corridor Transfer a besoin d'acceder a vos photos pour importer votre piece d'identite.",
+          "cameraPermission": "Corridor Transfer a besoin de l'appareil photo pour photographier votre piece d'identite."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Corridor Transfer a besoin de l'appareil photo pour photographier votre piece d'identite et realiser votre selfie de verification.",
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Corridor Transfer utilise Face ID pour autoriser vos transferts d'argent."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/splash-icon.png",
+          "imageWidth": 180,
+          "resizeMode": "contain",
+          "backgroundColor": "#0B0F19"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

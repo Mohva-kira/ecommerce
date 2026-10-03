@@ -1,50 +1,116 @@
-# Welcome to your Expo app 👋
+# Application Fintech - Transfert d'Argent
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Application mobile Expo React Native pour le transfert d'argent depuis la France vers le Mobile Money au Mali (Orange Money, Moov Money, Wave).
 
-## Get started
+## 🚀 Fonctionnalités
 
-1. Install dependencies
+- **Authentification sécurisée** : Login, Register, OTP avec stockage sécurisé des tokens
+- **Dashboard** : Affichage du solde avec animations, bénéficiaires favoris
+- **Transfert d'argent** : Flow complet de transfert avec sélection d'opérateur, saisie montant, bénéficiaire, paiement par carte
+- **Conversion temps réel** : EUR → FCFA avec taux de change et calcul automatique des frais (2%)
+- **Historique** : Liste des transactions avec filtres par statut
+- **Profil & KYC** : Vérification d'identité en 3 étapes (Identité, Adresse, Documents)
 
-   ```bash
-   npm install
-   ```
+## 🛠️ Stack Technique
 
-2. Start the app
+- **Expo React Native** (~52.0)
+- **TypeScript**
+- **NativeWind** (TailwindCSS)
+- **Redux Toolkit** + **RTK Query**
+- **React Navigation** (Expo Router)
+- **React Hook Form** + **Zod** (validation)
+- **Expo SecureStore** (stockage sécurisé)
+- **React Native Reanimated** (animations)
 
-   ```bash
-    npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+## 📦 Installation
 
 ```bash
-npm run reset-project
+npm install
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+## 🏃 Démarrage
 
-## Learn more
+```bash
+# Démarrer le serveur de développement
+npm start
 
-To learn more about developing your project with Expo, look at the following resources:
+# Lancer sur Android
+npm run android
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+# Lancer sur iOS
+npm run ios
+```
 
-## Join the community
+## 🧪 Mode Démo
 
-Join our community of developers creating universal apps.
+L'application utilise des APIs mockées pour la démo :
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+- **Login** : Utilisez n'importe quel email/téléphone avec le mot de passe `password123`
+- **OTP** : Utilisez le code `123456`
+- **Taux de change** : Fixe à 1 EUR = 655 FCFA
+- **Frais** : 2% du montant transféré
+- **Transferts** : Simulés avec latence réaliste (1-3 secondes)
+
+## 📁 Structure du Projet
+
+```
+src/
+ ├─ app/                 # Expo Router (écrans)
+ ├─ components/          # Composants UI réutilisables
+ ├─ store/              # Redux Toolkit (slices + RTK Query)
+ ├─ services/            # Services mock (API)
+ ├─ hooks/               # Hooks personnalisés
+ ├─ utils/               # Utilitaires (formatters, validators)
+ ├─ types/               # Types TypeScript
+ └─ constants/           # Constantes (couleurs, config)
+```
+
+## 🔐 Sécurité
+
+- Tokens stockés dans Expo SecureStore
+- Validation côté client avec Zod
+- Pas de données sensibles en clair
+- Architecture prête pour intégration backend réel
+
+## 📱 Écrans
+
+### Authentification
+- Splash Screen
+- Login
+- Register
+- OTP Verification
+
+### Principal (Tabs)
+- Dashboard/Home
+- Transfert
+- Historique
+- Profil
+
+### Transfert
+- Sélection opérateur
+- Saisie montant
+- Saisie bénéficiaire
+- Paiement carte
+- Confirmation
+- Succès
+
+### KYC
+- Identité
+- Adresse
+- Documents
+
+## 🎨 Design
+
+- Style fintech moderne avec palette africaine
+- Gradients premium
+- Animations fluides (Reanimated)
+- Feedback haptique sur actions importantes
+- UI/UX optimisée pour la diaspora
+
+## 📝 Notes
+
+Cette application est conçue pour une démo investisseurs/banque/régulateur. Les APIs sont mockées mais l'architecture est prête pour une intégration backend réelle.
+
+## 📄 Licence
+
+Private
