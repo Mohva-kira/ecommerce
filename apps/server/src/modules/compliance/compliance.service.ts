@@ -23,7 +23,6 @@ import { KYC_TIER } from '@corridor/shared';
 import {
   BeneficiaryBlockedError,
   ComplianceRejectedError,
-  ComplianceUnderReviewError,
   KycTierInsufficientError,
   RateLimitedError,
   UserSuspendedError,
@@ -42,11 +41,25 @@ export interface AuthorizeInput {
   readonly payoutXofUnits: bigint;
 }
 
-export interface AuthorizeResult {
-  readonly ceiling: CeilingState;
-  /** Whether the gating screening cleared, for the transaction's compliance column. */
-  readonly screeningClear: boolean;
-}
+/**
+ * The outcome of the gate.
+ *
+ * A screening refusal is returned as a VERDICT, not thrown. This matters for a reason
+ * that is easy to miss: the gate runs inside the initiation's database transaction, and
+ * throwing from there rolls the whole transaction back - including the `AmlScreening`
+ * rows that are the EVIDENCE of the match, and the review case itself. A confirmed
+ * sanctions hit that leaves no record is exactly what a regulator will not forgive. The
+ * caller commits the evidence first and raises the client-facing error afterwards.
+ *
+ * Failures that leave nothing worth keeping (a suspended account, an exceeded ceiling,
+ * a velocity limit) still throw: rolling those back is correct.
+ */
+export type AuthorizeResult =
+  | { readonly verdict: 'CLEAR'; readonly ceiling: CeilingState }
+  /** A confirmed match. Evidence is recorded; the transfer must be terminated. */
+  | { readonly verdict: 'REJECTED' }
+  /** A potential match or a screening error (fail-closed). Held for a human. */
+  | { readonly verdict: 'UNDER_REVIEW' };
 
 @Injectable()
 export class ComplianceService {
@@ -94,7 +107,19 @@ export class ComplianceService {
 
     // 3. Sanctions, both parties. The beneficiary matters as much as the sender: the
     // regulation is about who receives the funds, not only who sends them.
-    const screeningClear = await this.screenBothParties(user, beneficiary, txId, tx);
+    const screening = await this.screenBothParties(user, beneficiary, txId, tx);
+    if (screening !== 'CLEAR') {
+      // Evidence is already written. Stop BEFORE the ceiling so no allowance is held for a
+      // transfer that will not proceed, and record the outcome on the transaction.
+      await tx.transaction.update({
+        where: { id: txId },
+        data: {
+          complianceStatus: screening === 'REJECTED' ? 'REJECTED' : 'UNDER_REVIEW',
+          complianceCheckedAt: new Date(),
+        },
+      });
+      return { verdict: screening };
+    }
 
     // 4. Our own blocklist is already covered by `isBlocked` above; the velocity rules
     // are the behavioural layer.
@@ -111,13 +136,10 @@ export class ComplianceService {
 
     await tx.transaction.update({
       where: { id: txId },
-      data: {
-        complianceStatus: screeningClear ? 'CLEAR' : 'UNDER_REVIEW',
-        complianceCheckedAt: new Date(),
-      },
+      data: { complianceStatus: 'CLEAR', complianceCheckedAt: new Date() },
     });
 
-    return { ceiling, screeningClear };
+    return { verdict: 'CLEAR', ceiling };
   }
 
   /**
@@ -136,7 +158,7 @@ export class ComplianceService {
     beneficiary: AuthorizeInput['beneficiary'],
     txId: string,
     tx: PrismaTx,
-  ): Promise<boolean> {
+  ): Promise<'CLEAR' | 'REJECTED' | 'UNDER_REVIEW'> {
     const senderName = [user.firstName, user.lastName].filter(Boolean).join(' ').trim();
 
     const subjects: ScreeningSubject[] = [
@@ -155,30 +177,24 @@ export class ComplianceService {
       },
     ];
 
-    let clear = true;
+    // Both parties are ALWAYS screened and recorded, even once the first has already
+    // matched: the evidence for the second is just as much a record, and stopping early
+    // would leave half a file.
+    let verdict: 'CLEAR' | 'REJECTED' | 'UNDER_REVIEW' = 'CLEAR';
     for (const subject of subjects) {
       const outcome = await this.screening.screenBlocking(subject);
       await this.screening.record(subject, outcome, txId, 'local-replica', tx);
 
       if (outcome.decision === 'CONFIRMED_MATCH') {
-        this.logger.error(
-          `confirmed sanctions match on the ${subject.type} of tx ${txId}; refusing`,
-        );
-        throw new ComplianceRejectedError();
-      }
-      if (outcome.decision !== 'CLEAR') {
-        this.logger.warn(
-          `${subject.type} of tx ${txId} returned ${outcome.decision}; holding for review`,
-        );
-        clear = false;
+        this.logger.error(`confirmed sanctions match on the ${subject.type} of tx ${txId}`);
+        verdict = 'REJECTED';
+      } else if (outcome.decision !== 'CLEAR' && verdict !== 'REJECTED') {
+        // ERROR is grouped with POTENTIAL_MATCH on purpose: fail-closed.
+        this.logger.warn(`${subject.type} of tx ${txId} returned ${outcome.decision}; holding`);
+        verdict = 'UNDER_REVIEW';
       }
     }
-
-    // Held, not refused: a human arbitrates. Crucially this happens BEFORE any
-    // PaymentIntent exists, so there is no authorization to unwind.
-    if (!clear) throw new ComplianceUnderReviewError();
-
-    return clear;
+    return verdict;
   }
 
   /**

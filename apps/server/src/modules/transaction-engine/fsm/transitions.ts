@@ -74,12 +74,20 @@ export const TRANSITION_TABLE: Readonly<Record<TxStatus, readonly EdgeSpec[]>> =
       drivers: [HTTP],
       why: 'cleared; a PaymentIntent was created and 3DS is required',
     },
+    // There is deliberately NO edge from here to PAYIN_RESERVED. A provider that
+    // authorizes synchronously (no 3DS) still goes through AWAITING_PAYIN_AUTH and the
+    // webhook processor, so reservation - and the J1 journal that must accompany it - has
+    // exactly one door.
     {
-      to: TX_STATUS.PAYIN_RESERVED,
-      drivers: [HTTP, WEBHOOK],
-      why: 'cleared and authorized in one round trip (no challenge)',
+      to: TX_STATUS.PAYIN_FAILED,
+      // WORKER covers a request that died between the compliance commit and the provider
+      // call, leaving the transaction here with a live ceiling hold.
+      // ADMIN closes a case whose screening review ended in CLEAR: the sender already got
+      // an "under review" answer and no payment intent exists, so the transfer cannot
+      // resume and must be re-submitted.
+      drivers: [HTTP, WEBHOOK, WORKER, ADMIN],
+      why: 'the card was declined, the request died before the provider, or a review closed',
     },
-    { to: TX_STATUS.PAYIN_FAILED, drivers: [HTTP, WEBHOOK], why: 'the card was declined' },
     {
       to: TX_STATUS.COMPLIANCE_REJECTED,
       drivers: [HTTP, WORKER, ADMIN],
@@ -112,7 +120,11 @@ export const TRANSITION_TABLE: Readonly<Record<TxStatus, readonly EdgeSpec[]>> =
   [TX_STATUS.PAYIN_RESERVED]: [
     {
       to: TX_STATUS.PAYOUT_QUEUED,
-      drivers: [HTTP, WORKER, WEBHOOK],
+      // WORKER only. Entry into the payout phase is event-driven (the webhook handler
+      // enqueues the dispatch job, and the dispatch processor applies this edge). An HTTP
+      // request opening phase 2 would sidestep the queue and put the 2PC ordering of
+      // invariant #2 in the hands of whichever request handler got there first.
+      drivers: [WORKER],
       why: 'phase 1 complete; the disbursement order may now be enqueued',
     },
     {
@@ -208,6 +220,14 @@ export const TRANSITION_TABLE: Readonly<Record<TxStatus, readonly EdgeSpec[]>> =
   [TX_STATUS.PAYIN_VOIDING]: [
     { to: TX_STATUS.REVERSED, drivers: [WORKER, WEBHOOK], why: 'the authorization was cancelled' },
     {
+      // A void is refused once the charge is captured. The remedy is a refund, not a
+      // retry: retrying a void that can never succeed would burn the SLA and leave the
+      // customer debited.
+      to: TX_STATUS.REFUND_PENDING,
+      drivers: [WORKER],
+      why: 'void impossible, the charge was already captured',
+    },
+    {
       to: TX_STATUS.RECONCILIATION_REQUIRED,
       drivers: [WORKER],
       why: 'the void itself failed; a human must confirm the hold was released',
@@ -250,8 +270,19 @@ export const TRANSITION_TABLE: Readonly<Record<TxStatus, readonly EdgeSpec[]>> =
   ],
 
   [TX_STATUS.RECONCILIATION_REQUIRED]: [
-    { to: TX_STATUS.PAYOUT_CONFIRMED, drivers: [WORKER, ADMIN], why: 'reconciled as credited' },
-    { to: TX_STATUS.PAYOUT_REJECTED, drivers: [WORKER, ADMIN], why: 'reconciled as not executed' },
+    // WEBHOOK is allowed here on purpose. A late operator callback is exactly how an
+    // indeterminate payout is supposed to resolve; refusing it would strand the transfer
+    // in reconciliation while the answer sits in a stored webhook.
+    {
+      to: TX_STATUS.PAYOUT_CONFIRMED,
+      drivers: [WORKER, WEBHOOK, ADMIN],
+      why: 'reconciled as credited',
+    },
+    {
+      to: TX_STATUS.PAYOUT_REJECTED,
+      drivers: [WORKER, WEBHOOK, ADMIN],
+      why: 'reconciled as not executed',
+    },
     { to: TX_STATUS.PAYIN_VOIDING, drivers: [ADMIN], why: 'a human confirmed nothing was disbursed' },
     { to: TX_STATUS.REFUND_PENDING, drivers: [ADMIN], why: 'already captured; refund under dual control' },
     { to: TX_STATUS.COMPLETED, drivers: [ADMIN], why: 'capture confirmed out of band' },

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../infrastructure';
 import { FeeService } from './fee.service';
+import { QuotesController } from './quotes.controller';
 import { QuotesService } from './quotes.service';
 
 /**
@@ -10,6 +11,7 @@ import { QuotesService } from './quotes.service';
  */
 @Module({
   imports: [PrismaModule],
+  controllers: [QuotesController],
   providers: [FeeService, QuotesService],
   exports: [QuotesService, FeeService],
 })

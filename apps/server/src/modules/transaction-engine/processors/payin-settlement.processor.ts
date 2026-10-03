@@ -19,7 +19,7 @@ import { Inject, Logger } from '@nestjs/common';
 import type { Job } from 'bullmq';
 import { TX_STATUS } from '@corridor/shared';
 import { StaleTransitionError } from '../../../common';
-import { PrismaService, QUEUE, QueueService } from '../../../infrastructure';
+import { PrismaService, QUEUE, QueueService, voidSlaBackoff } from '../../../infrastructure';
 import {
   j1rPayInVoid,
   j4fCaptureWriteoff,
@@ -155,7 +155,17 @@ export class PayInCaptureProcessor extends WorkerHost {
   }
 }
 
-@Processor(QUEUE.PAYIN_VOID, { concurrency: 10 })
+@Processor(QUEUE.PAYIN_VOID, {
+  concurrency: 10,
+  settings: {
+    // The queue is configured with `backoff: { type: 'void-sla' }`, a NAMED strategy, and
+    // BullMQ resolves the name on the worker. Without registering it here the first
+    // failed void would throw "unknown backoff strategy" instead of retrying - on the
+    // one queue with a hard 15-second SLA.
+    backoffStrategy: (attemptsMade: number, type?: string): number =>
+      type === 'void-sla' ? voidSlaBackoff(attemptsMade) : 1_000,
+  },
+})
 export class PayInVoidProcessor extends WorkerHost {
   private readonly logger = new Logger(PayInVoidProcessor.name);
 

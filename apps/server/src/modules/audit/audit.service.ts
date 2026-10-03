@@ -74,23 +74,29 @@ export class AuditService {
   }
 
   /** Inside an existing transaction: use where the audit row is the artefact. */
-  async recordIn(tx: PrismaTx, entry: AuditEntry): Promise<void> {
-    await tx.auditLog.create({ data: this.toData(entry) });
+  async recordIn(tx: PrismaTx, entry: AuditEntry): Promise<string> {
+    const data = this.toData(entry);
+    await tx.auditLog.create({ data });
+    return data.id;
   }
 
-  async record(entry: AuditEntry): Promise<void> {
-    await this.prisma.client.auditLog.create({ data: this.toData(entry) });
+  /** Returns the id of the row written, which admin responses expose as `auditLogId`. */
+  async record(entry: AuditEntry): Promise<string> {
+    const data = this.toData(entry);
+    await this.prisma.client.auditLog.create({ data });
+    return data.id;
   }
 
   /**
    * Never throws. Used by the interceptor, where losing an audit line is strictly
    * better than turning a completed transfer into a 500.
    */
-  async recordSafe(entry: AuditEntry): Promise<void> {
+  async recordSafe(entry: AuditEntry): Promise<string | null> {
     try {
-      await this.record(entry);
+      return await this.record(entry);
     } catch (error) {
       this.logger.error(`audit write failed for ${entry.action}: ${String(error)}`);
+      return null;
     }
   }
 

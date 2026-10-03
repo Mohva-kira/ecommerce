@@ -38,8 +38,11 @@ import {
   type CreateTransferResponse,
   type PayInAction,
   type Transfer as TransferDto,
+  type TransferReceipt,
 } from '@corridor/shared';
 import {
+  ComplianceRejectedError,
+  ComplianceUnderReviewError,
   InsufficientFloatError,
   InvalidMsisdnError,
   NotFoundError,
@@ -149,9 +152,12 @@ export class TransfersService {
       // float cannot cover (progress-tracker.md Open Question 11).
       await this.assertFloatCovers(quote.payoutXofUnits);
 
-      // Step 5. Throws on any refusal, so there is no path from here to an authorize
-      // that skipped it.
-      await this.compliance.authorize(
+      // Step 5. The gate returns a VERDICT for screening outcomes rather than throwing,
+      // because throwing here would roll back the transaction - and with it the
+      // `AmlScreening` evidence and the review case. Failures with nothing worth keeping
+      // (suspended account, ceiling, velocity) still throw and still roll back, which is
+      // correct for them.
+      const verdict = await this.compliance.authorize(
         {
           user,
           beneficiary: {
@@ -166,8 +172,41 @@ export class TransfersService {
         tx,
       );
 
-      return { transaction: draft, user, msisdn: beneficiary.snapshot.msisdnE164 };
+      if (verdict.verdict === 'REJECTED') {
+        await this.transitions.apply(
+          {
+            txId: transaction.id,
+            from: TX_STATUS.COMPLIANCE_PENDING,
+            to: TX_STATUS.COMPLIANCE_REJECTED,
+            fsmVersion: draft.fsmVersion,
+            driver: 'HTTP',
+            reason: 'screening produced a confirmed match',
+            patch: {
+              failureCode: 'COMPLIANCE_REJECTED',
+              failureMessage: 'rejected by compliance',
+              completedAt: new Date(),
+            },
+          },
+          tx,
+        );
+        return { refusal: new ComplianceRejectedError() };
+      }
+      if (verdict.verdict === 'UNDER_REVIEW') {
+        // Stays COMPLIANCE_PENDING. No payment intent exists, so there is nothing to
+        // unwind; the case waits in the admin review queue.
+        return { refusal: new ComplianceUnderReviewError() };
+      }
+
+      return {
+        refusal: null,
+        transaction: draft,
+        user,
+        msisdn: beneficiary.snapshot.msisdnE164,
+      };
     });
+
+    // The evidence is committed. Only now is the refusal raised to the client.
+    if (prepared.refusal !== null) throw prepared.refusal;
 
     // Step 6, outside the transaction. See the file header on why.
     return this.authorizePayIn(prepared.transaction, prepared.msisdn, idempotencyKey);
@@ -415,6 +454,48 @@ export class TransfersService {
       items: page.map((row) => this.toDto(row)),
       nextCursor: hasMore ? (page[page.length - 1]?.id ?? null) : null,
       hasMore,
+    };
+  }
+
+  /**
+   * The receipt, itemised.
+   *
+   * Includes the sub-franc rounding residual as its own line. Invariant #5 forbids a
+   * hidden FX margin, and flooring the conversion is exactly a margin if the receipt
+   * stays silent about it: the sender sent 50 EUR worth 32 797,85 FCFA and the wallet
+   * received 32 797. Showing the 0,85 is what makes the rounding disclosed rather than
+   * kept.
+   */
+  async receipt(userId: string, txId: string): Promise<TransferReceipt> {
+    const transaction = await this.prisma.client.transaction.findUnique({
+      where: { id: txId },
+      include: { quote: true },
+    });
+    if (!transaction || transaction.senderId !== userId) {
+      throw new NotFoundError('transfer', txId);
+    }
+
+    const { residualNum, residualDen } = transaction.quote;
+    // Rendered as milli-francs (an integer) so the wire amount stays a plain integer and
+    // never a float. 0,850 FCFA travels as 850.
+    const residualMilliXof = (residualNum * 1_000n) / residualDen;
+
+    return {
+      transfer: this.toDto(transaction),
+      breakdown: [
+        { label: 'Montant débité', amount: toMinorUnits(transaction.grossEurCents), currency: 'EUR', kind: 'DEBIT' },
+        { label: 'Frais de service', amount: toMinorUnits(transaction.feeEurCents), currency: 'EUR', kind: 'FEE' },
+        { label: 'Montant converti', amount: toMinorUnits(transaction.principalEurCents), currency: 'EUR', kind: 'CONVERTED' },
+        { label: 'Montant reçu', amount: toMinorUnits(transaction.payoutXofUnits), currency: 'XOF', kind: 'CREDITED' },
+        {
+          label: 'Arrondi (milli-FCFA)',
+          amount: toMinorUnits(residualMilliXof),
+          currency: 'XOF',
+          kind: 'ROUNDING',
+        },
+      ],
+      parityDisplay: this.parity.parityDisplay,
+      issuedAt: new Date().toISOString(),
     };
   }
 

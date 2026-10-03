@@ -18,16 +18,10 @@ import type { Job } from 'bullmq';
 import { TX_STATUS } from '@corridor/shared';
 import { StaleTransitionError } from '../../../common';
 import { PrismaService, QUEUE, QueueService } from '../../../infrastructure';
-import {
-  j1PayInReserve,
-  j2PayOutDispatch,
-  j2rPayOutReverse,
-  j3PayOutConfirm,
-  j5Refund,
-  PostingService,
-} from '../../ledger';
+import { j1PayInReserve, j5Refund, PostingService } from '../../ledger';
 import { ComplianceService } from '../../compliance';
 import { TransitionService } from '../fsm/transition.service';
+import { PayoutResolutionService } from '../payout-resolution.service';
 import { amountsOf } from './amounts';
 
 interface WebhookJob {
@@ -47,6 +41,7 @@ export class WebhookProcessor extends WorkerHost {
     private readonly posting: PostingService,
     private readonly compliance: ComplianceService,
     private readonly queues: QueueService,
+    private readonly resolution: PayoutResolutionService,
   ) {
     super();
   }
@@ -70,10 +65,20 @@ export class WebhookProcessor extends WorkerHost {
     }
 
     try {
-      await this.dispatchEvent(event.source, event.eventType, event.payload, event.txId);
+      const matchedTxId = await this.dispatchEvent(
+        event.source,
+        event.eventType,
+        event.payload,
+        event.txId,
+      );
       await this.prisma.client.webhookEvent.update({
         where: { id: webhookEventId },
-        data: { status: 'PROCESSED', processedAt: new Date() },
+        data: {
+          status: 'PROCESSED',
+          processedAt: new Date(),
+          // Stored so the admin timeline can show which webhooks touched a transaction.
+          ...(matchedTxId ? { txId: matchedTxId } : {}),
+        },
       });
     } catch (error) {
       if (error instanceof StaleTransitionError) {
@@ -102,7 +107,7 @@ export class WebhookProcessor extends WorkerHost {
     eventType: string,
     payload: unknown,
     txId: string | null,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const body = (payload ?? {}) as {
       kind?: string;
       intentRef?: string;
@@ -115,38 +120,45 @@ export class WebhookProcessor extends WorkerHost {
     const resolvedTxId = txId ?? (await this.resolveTxId(body));
     if (!resolvedTxId) {
       this.logger.warn(`webhook ${source}/${eventType} could not be matched to a transaction`);
-      return;
+      return null;
     }
 
     switch (body.kind) {
       case 'AUTHORIZED':
         await this.onPayInAuthorized(resolvedTxId, body.intentRef ?? null);
-        return;
+        return resolvedTxId;
       case 'PAYMENT_FAILED':
         await this.onPayInFailed(resolvedTxId, body.failureCode ?? 'CARD_DECLINED', body.message);
-        return;
+        return resolvedTxId;
       case 'CAPTURED':
         // The capture processor owns the COMPLETED transition and posts J4. The webhook
         // is confirmation, not a second writer - acting on it here would mean two paths
         // posting the same journal.
         this.logger.debug(`capture confirmed by webhook for tx ${resolvedTxId}`);
-        return;
+        return resolvedTxId;
       case 'CANCELED':
         this.logger.debug(`cancellation confirmed by webhook for tx ${resolvedTxId}`);
-        return;
+        return resolvedTxId;
       case 'REFUNDED':
         await this.onRefundSettled(resolvedTxId);
-        return;
+        return resolvedTxId;
       case 'CONFIRMED':
-        await this.onPayOutConfirmed(resolvedTxId, body.payOutRef ?? null);
-        return;
+        await this.resolution.confirm(
+          resolvedTxId,
+          body.payOutRef ?? null,
+          'WEBHOOK',
+          'operator confirmed the credit',
+        );
+        return resolvedTxId;
       case 'REJECTED':
-        await this.onPayOutRejected(
+        await this.resolution.reject(
           resolvedTxId,
           body.failureCode ?? 'OPERATOR_REFUSED',
-          body.message,
+          body.message ?? null,
+          'WEBHOOK',
+          `operator rejected: ${body.failureCode ?? 'OPERATOR_REFUSED'}`,
         );
-        return;
+        return resolvedTxId;
       case 'OTHER':
       case undefined:
       default:
@@ -154,6 +166,7 @@ export class WebhookProcessor extends WorkerHost {
         // dropped silently, so an event type we should be handling is discoverable.
         this.logger.debug(`webhook ${source}/${eventType} needs no action`);
     }
+    return resolvedTxId;
   }
 
   /** Matches an event to a transaction by whichever provider reference it carries. */
@@ -251,93 +264,6 @@ export class WebhookProcessor extends WorkerHost {
       );
     });
     await this.queues.enqueueNotification({ txId, kind: 'TRANSFER_FAILED', channel: 'PUSH' });
-  }
-
-  /**
-   * An operator callback confirming the credit.
-   *
-   * Accepts the transition from PAYOUT_UNKNOWN too: a late callback is exactly how an
-   * indeterminate dispatch is meant to resolve, and refusing it would strand the
-   * transfer in reconciliation despite having the answer in hand.
-   */
-  private async onPayOutConfirmed(txId: string, payOutRef: string | null): Promise<void> {
-    const moved = await this.prisma.serializable(async (tx) => {
-      const current = await this.transitions.loadIfIn(
-        txId,
-        [TX_STATUS.PAYOUT_DISPATCHED, TX_STATUS.PAYOUT_UNKNOWN, TX_STATUS.RECONCILIATION_REQUIRED],
-        tx,
-      );
-      if (!current) return false;
-
-      // A transfer that never got past an indeterminate dispatch has no J2, so the
-      // float commitment is posted here before J3 discharges it.
-      if (!(await this.posting.findJournalId(txId, 'PAYOUT_DISPATCH', tx))) {
-        await this.posting.post(j2PayOutDispatch(amountsOf(current), txId), tx);
-      }
-      await this.posting.post(j3PayOutConfirm(amountsOf(current), txId), tx);
-
-      await this.transitions.apply(
-        {
-          txId,
-          from: current.status,
-          to: TX_STATUS.PAYOUT_CONFIRMED,
-          fsmVersion: current.fsmVersion,
-          driver: 'WEBHOOK',
-          reason: 'operator confirmed the credit',
-          patch: {
-            payOutConfirmedAt: new Date(),
-            ...(payOutRef ? { payOutRef } : {}),
-          },
-        },
-        tx,
-      );
-      return true;
-    });
-
-    if (moved) await this.queues.enqueueCapture(txId);
-  }
-
-  private async onPayOutRejected(
-    txId: string,
-    code: string,
-    message: string | undefined,
-  ): Promise<void> {
-    const moved = await this.prisma.serializable(async (tx) => {
-      const current = await this.transitions.loadIfIn(
-        txId,
-        [TX_STATUS.PAYOUT_DISPATCHED, TX_STATUS.PAYOUT_UNKNOWN, TX_STATUS.RECONCILIATION_REQUIRED],
-        tx,
-      );
-      if (!current) return false;
-
-      const dispatchJournalId = await this.posting.findJournalId(txId, 'PAYOUT_DISPATCH', tx);
-      if (dispatchJournalId) {
-        await this.posting.post(
-          j2rPayOutReverse(amountsOf(current), txId, dispatchJournalId),
-          tx,
-        );
-      }
-
-      await this.transitions.apply(
-        {
-          txId,
-          from: current.status,
-          to: TX_STATUS.PAYOUT_REJECTED,
-          fsmVersion: current.fsmVersion,
-          driver: 'WEBHOOK',
-          reason: `operator rejected: ${code}`,
-          patch: {
-            failureCode: code,
-            failureMessage: message ?? code,
-            payOutRejectedAt: new Date(),
-          },
-        },
-        tx,
-      );
-      return true;
-    });
-
-    if (moved) await this.queues.enqueueVoid(txId, `payout rejected: ${code}`);
   }
 
   private async onRefundSettled(txId: string): Promise<void> {

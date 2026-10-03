@@ -929,6 +929,52 @@ model AdminSession {
 }
 
 // ===========================================================================
+// Dual control
+// ===========================================================================
+
+enum ApprovalKind {
+  REFUND
+  LEDGER_ADJUSTMENT
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXECUTED
+  FAILED
+}
+
+/// A financial action awaiting a SECOND, distinct administrator. Nothing is executed at
+/// request time: the request only records intent, and the approver's call is what moves
+/// money. Four-eyes control cannot be a flag on a single request, because the same person
+/// could then send it twice.
+model AdminApproval {
+  id                 String         @id
+  kind               ApprovalKind
+  status             ApprovalStatus @default(PENDING)
+  /// What will be executed, frozen at request time so the approver approves exactly
+  /// what was asked, not whatever the request has since become.
+  payload            Json
+  justification      String
+  requestedByAdminId String         @map("requested_by_admin_id")
+  decidedByAdminId   String?        @map("decided_by_admin_id")
+  decisionNote       String?        @map("decision_note")
+  /// Journal id or provider ref produced by execution.
+  resultRef          String?        @map("result_ref")
+  failureReason      String?        @map("failure_reason")
+  createdAt          DateTime       @default(now()) @map("created_at")
+  decidedAt          DateTime?      @map("decided_at")
+  executedAt         DateTime?      @map("executed_at")
+  /// An approval nobody acts on must not stay executable forever.
+  expiresAt          DateTime       @map("expires_at")
+
+  @@index([status, createdAt])
+  @@index([requestedByAdminId])
+  @@map("admin_approvals")
+}
+
+// ===========================================================================
 // Webhooks, reconciliation, treasury
 // ===========================================================================
 

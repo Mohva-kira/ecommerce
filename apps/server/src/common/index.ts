@@ -14,3 +14,6 @@ export {
 } from './interceptors/audit-log.interceptor';
 export { RequestIdMiddleware, REQUEST_ID_HEADER } from './middleware/request-id.middleware';
 export { CommonModule } from './common.module';
+export * from './guards';
+export { ZodValidationPipe, zod } from './pipes/zod-validation.pipe';
+export { encryptField, decryptField } from './crypto/field-encryption';

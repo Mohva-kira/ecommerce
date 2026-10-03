@@ -37,6 +37,10 @@ export const createTransferRequestSchema = z.object({
   /** Where the provider sends the user back after a 3DS challenge. */
   returnUrl: z.string().url().optional(),
 })
+  // Strict: an unknown key is a client bug. The request carries no amounts by design,
+  // so a client sending `amountEurCents` here believes it is choosing the amount, and
+  // silently ignoring it would hide that misunderstanding.
+  .strict()
   .refine(
     (v) => (v.beneficiaryId === undefined) !== (v.newBeneficiary === undefined),
     { message: 'provide exactly one of beneficiaryId or newBeneficiary' },

@@ -7,9 +7,13 @@
  * payout rejection voids the authorization within 15 s") becomes an executable
  * end-to-end test rather than a manual exercise against a sandbox.
  *
- * Determinism comes from the scenario encoded in the transfer's metadata, which the
- * engine derives from the last two digits of the beneficiary MSISDN. Nothing here is
- * random: a flaky stub would make every failure ambiguous.
+ * Determinism comes from the scenario the engine derives from the last two digits of
+ * the beneficiary MSISDN and passes in the command metadata. Nothing here is random: a
+ * flaky stub would make every failure ambiguous.
+ *
+ * State lives in Redis, not in this object. The API process authorizes an intent while
+ * the worker process captures or voids it, so process-local state would answer "unknown
+ * intent" for something the API had just created - which a real provider never does.
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -17,6 +21,7 @@ import type { PayInProviderKind } from '@prisma/client';
 import { STUB_SCENARIO } from '@corridor/shared';
 import { newId } from '../../../common';
 import { APP_CONFIG, type AppConfig } from '../../../config';
+import { StubStateStore } from '../../../infrastructure';
 import {
   err,
   ok,
@@ -31,7 +36,6 @@ import {
   type WebhookVerificationError,
 } from '../ports/pay-in.port';
 
-/** What the stub remembers about an intent, in process memory. */
 interface StubIntent {
   intentRef: string;
   txId: string;
@@ -39,26 +43,39 @@ interface StubIntent {
   scenario: string;
   status: PayInIntentSnapshot['status'];
   chargeRef: string | null;
-  authExpiresAt: Date | null;
+  authExpiresAt: string | null;
 }
 
 @Injectable()
 export class StubPayInAdapter implements PayInProvider {
   readonly kind: PayInProviderKind = 'STUB';
   private readonly logger = new Logger(StubPayInAdapter.name);
-  private readonly intents = new Map<string, StubIntent>();
-  /** Replayed idempotency: the same key must return the same intent. */
-  private readonly byIdempotencyKey = new Map<string, string>();
 
-  constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {}
+  constructor(
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly store: StubStateStore,
+  ) {}
+
+  private intentKey(ref: string): string {
+    return `payin:intent:${ref}`;
+  }
+
+  private async load(ref: string): Promise<StubIntent | null> {
+    return this.store.get<StubIntent>(this.intentKey(ref));
+  }
+
+  private async save(intent: StubIntent): Promise<void> {
+    await this.store.set(this.intentKey(intent.intentRef), intent);
+  }
 
   async authorize(cmd: PayInAuthorizeCommand): Promise<PayInAuthorizeResult> {
     // The real providers deduplicate on their own idempotency key; the stub must too,
-    // otherwise a retry would create a second intent and the test would pass against
-    // the stub while failing in production.
-    const existingRef = this.byIdempotencyKey.get(cmd.idempotencyKey);
+    // otherwise a retry would create a second intent and a test would pass against the
+    // stub while failing in production.
+    const idemKey = `payin:idem:${cmd.idempotencyKey}`;
+    const existingRef = await this.store.get<string>(idemKey);
     if (existingRef) {
-      const existing = this.intents.get(existingRef);
+      const existing = await this.load(existingRef);
       if (existing) return this.resultFor(existing);
     }
 
@@ -72,17 +89,17 @@ export class StubPayInAdapter implements PayInProvider {
       chargeRef: null,
       authExpiresAt: new Date(
         Date.now() + this.config.engine.payInAuthValiditySeconds * 1_000,
-      ),
+      ).toISOString(),
     };
-    this.intents.set(intent.intentRef, intent);
-    this.byIdempotencyKey.set(cmd.idempotencyKey, intent.intentRef);
+    await this.save(intent);
+    await this.store.set(idemKey, intent.intentRef);
 
     this.logger.debug(`stub authorize: scenario ${scenario}, intent ${intent.intentRef}`);
     return this.resultFor(intent);
   }
 
   private resultFor(intent: StubIntent): PayInAuthorizeResult {
-    if (intent.scenario === STUB_SCENARIO.REQUIRES_3DS) {
+    if (intent.status === 'REQUIRES_ACTION') {
       return {
         kind: 'REQUIRES_ACTION',
         intentRef: intent.intentRef,
@@ -92,21 +109,21 @@ export class StubPayInAdapter implements PayInProvider {
     return {
       kind: 'RESERVED',
       intentRef: intent.intentRef,
-      authExpiresAt: intent.authExpiresAt ?? new Date(),
+      authExpiresAt: new Date(intent.authExpiresAt ?? Date.now()),
     };
   }
 
   async capture(
     intentRef: string,
-    amountEurCents: bigint,
+    _amountEurCents: bigint,
     _idempotencyKey: string,
   ): Promise<{ chargeRef: string; capturedAt: Date }> {
-    const intent = this.intents.get(intentRef);
+    const intent = await this.load(intentRef);
     if (!intent) throw new Error(`stub: unknown intent ${intentRef}`);
 
     // Scenario 04 reproduces the worst case in the whole design: the payout already
-    // settled and the capture now fails, so money went out and never came in. The
-    // engine must land in CAPTURE_FAILED and raise a treasury alert, not retry forever.
+    // settled and the capture now fails, so money went out and never came in. The engine
+    // must land in CAPTURE_FAILED and raise a treasury alert, not retry forever.
     if (intent.scenario === STUB_SCENARIO.CAPTURE_FAILURE) {
       throw new Error('stub: capture refused by the issuer (scenario 04)');
     }
@@ -120,7 +137,7 @@ export class StubPayInAdapter implements PayInProvider {
 
     intent.status = 'CAPTURED';
     intent.chargeRef = `ch_stub_${newId()}`;
-    void amountEurCents;
+    await this.save(intent);
     return { chargeRef: intent.chargeRef, capturedAt: new Date() };
   }
 
@@ -129,12 +146,13 @@ export class StubPayInAdapter implements PayInProvider {
     reason: VoidReason,
     _idempotencyKey: string,
   ): Promise<{ voidedAt: Date }> {
-    const intent = this.intents.get(intentRef);
+    const intent = await this.load(intentRef);
     if (!intent) throw new Error(`stub: unknown intent ${intentRef}`);
     if (intent.status === 'CAPTURED') {
       throw new Error('stub: already captured, a void is no longer possible - refund instead');
     }
     intent.status = 'CANCELED';
+    await this.save(intent);
     this.logger.debug(`stub void: ${intentRef} (${reason})`);
     return { voidedAt: new Date() };
   }
@@ -150,7 +168,7 @@ export class StubPayInAdapter implements PayInProvider {
   }
 
   async getIntent(intentRef: string): Promise<PayInIntentSnapshot> {
-    const intent = this.intents.get(intentRef);
+    const intent = await this.load(intentRef);
     if (!intent) {
       return {
         intentRef,
@@ -165,14 +183,14 @@ export class StubPayInAdapter implements PayInProvider {
       status: intent.status,
       amountEurCents: intent.amountEurCents,
       chargeRef: intent.chargeRef,
-      authExpiresAt: intent.authExpiresAt,
+      authExpiresAt: intent.authExpiresAt ? new Date(intent.authExpiresAt) : null,
     };
   }
 
   /**
-   * The stub signs with the configured webhook secret using the same HMAC-SHA256
-   * scheme as the real adapter, so the verification path itself is exercised in tests
-   * rather than bypassed. A stub that skipped verification would leave the single most
+   * The stub signs with the configured webhook secret using the same HMAC-SHA256 scheme
+   * as the real adapter, so the verification path itself is exercised in tests rather
+   * than bypassed. A stub that skipped verification would leave the single most
    * security-sensitive code path untested.
    */
   verifyWebhook(
@@ -237,11 +255,12 @@ export class StubPayInAdapter implements PayInProvider {
     return { provider: 'STUB', publishableKey: 'pk_stub' };
   }
 
-  /** Test seam: lets an e2e test drive a 3DS confirmation without a browser. */
-  confirmAction(intentRef: string): boolean {
-    const intent = this.intents.get(intentRef);
+  /** Plays the cardholder completing a 3DS challenge. Used by the dev confirm route. */
+  async confirmAction(intentRef: string): Promise<boolean> {
+    const intent = await this.load(intentRef);
     if (!intent || intent.status !== 'REQUIRES_ACTION') return false;
     intent.status = 'AUTHORIZED';
+    await this.save(intent);
     return true;
   }
 }

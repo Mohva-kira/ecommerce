@@ -21,6 +21,7 @@ import type { PayOutProviderKind, PayoutCountry, PayoutOperator } from '@prisma/
 import { STUB_SCENARIO } from '@corridor/shared';
 import { newId } from '../../../common';
 import { APP_CONFIG, type AppConfig } from '../../../config';
+import { StubStateStore } from '../../../infrastructure';
 import { err, ok, type Result, type WebhookVerificationError } from '../../payment-in/ports/pay-in.port';
 import type {
   PayOutDispatchCommand,
@@ -38,7 +39,8 @@ interface StubOrder {
   scenario: string;
   status: PayOutStatusSnapshot['status'];
   failureCode: PayOutRejectCode | null;
-  settledAt: Date | null;
+  /** ISO string: Redis stores JSON, and a Date would not survive the round trip. */
+  settledAt: string | null;
   /** Poll count, so the stub can confirm after a realistic couple of polls. */
   polls: number;
 }
@@ -62,26 +64,40 @@ export class StubPayOutAdapter implements PayOutProvider {
   ] as const);
 
   private readonly logger = new Logger(StubPayOutAdapter.name);
-  private readonly orders = new Map<string, StubOrder>();
-  /** Keyed by our providerRequestId, which is how a retry finds the original order. */
-  private readonly byRequestId = new Map<string, string>();
 
-  constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {}
+  /**
+   * Order state lives in Redis: a retried dispatch and the polls that follow may be
+   * served by a different worker than the one that placed the order, and a real operator
+   * remembers an order whichever of our processes asks about it.
+   */
+  constructor(
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly store: StubStateStore,
+  ) {}
+
+  private orderKey(ref: string): string {
+    return `payout:order:${ref}`;
+  }
+
+  /** Keyed by our providerRequestId, which is how a retry finds the original order. */
+  private requestKey(requestId: string): string {
+    return `payout:request:${requestId}`;
+  }
 
   async dispatch(cmd: PayOutDispatchCommand): Promise<PayOutDispatchResult> {
     // Operator-side idempotency. A retried dispatch after a timeout must NOT create a
     // second disbursement - reproducing that here is the whole point of sending a
     // stable providerRequestId.
-    const existingRef = this.byRequestId.get(cmd.providerRequestId);
+    const existingRef = await this.store.get<string>(this.requestKey(cmd.providerRequestId));
     if (existingRef) {
-      const existing = this.orders.get(existingRef);
+      const existing = await this.store.get<StubOrder>(this.orderKey(existingRef));
       if (existing) {
         this.logger.debug(`stub dispatch: replaying order ${existing.payOutRef}`);
         return existing.status === 'SUCCESS'
           ? {
               kind: 'CONFIRMED',
               payOutRef: existing.payOutRef,
-              confirmedAt: existing.settledAt ?? new Date(),
+              confirmedAt: existing.settledAt ? new Date(existing.settledAt) : new Date(),
             }
           : { kind: 'ACCEPTED', payOutRef: existing.payOutRef, acceptedAt: new Date(), pollAfterMs: 2_000 };
       }
@@ -105,14 +121,14 @@ export class StubPayOutAdapter implements PayOutProvider {
     if (scenario === STUB_SCENARIO.PAYOUT_TIMEOUT) {
       // Indeterminate. The order is recorded as PENDING, because in reality it may
       // well have been accepted - which is exactly why the caller must not void.
-      this.record(cmd, 'PENDING');
+      await this.record(cmd, 'PENDING');
       this.logger.warn(
         `stub dispatch: timeout for ${cmd.msisdnE164}; outcome is indeterminate, do not compensate`,
       );
       return { kind: 'UNKNOWN', providerRequestId: cmd.providerRequestId, cause: 'TIMEOUT' };
     }
 
-    const order = this.record(cmd, 'PENDING');
+    const order = await this.record(cmd, 'PENDING');
     return {
       kind: 'ACCEPTED',
       payOutRef: order.payOutRef,
@@ -121,7 +137,10 @@ export class StubPayOutAdapter implements PayOutProvider {
     };
   }
 
-  private record(cmd: PayOutDispatchCommand, status: PayOutStatusSnapshot['status']): StubOrder {
+  private async record(
+    cmd: PayOutDispatchCommand,
+    status: PayOutStatusSnapshot['status'],
+  ): Promise<StubOrder> {
     const order: StubOrder = {
       payOutRef: `po_stub_${newId()}`,
       providerRequestId: cmd.providerRequestId,
@@ -132,8 +151,8 @@ export class StubPayOutAdapter implements PayOutProvider {
       settledAt: null,
       polls: 0,
     };
-    this.orders.set(order.payOutRef, order);
-    this.byRequestId.set(cmd.providerRequestId, order.payOutRef);
+    await this.store.set(this.orderKey(order.payOutRef), order);
+    await this.store.set(this.requestKey(cmd.providerRequestId), order.payOutRef);
     return order;
   }
 
@@ -149,8 +168,9 @@ export class StubPayOutAdapter implements PayOutProvider {
     payOutRef?: string | null;
     providerRequestId: string;
   }): Promise<PayOutStatusSnapshot> {
-    const payOutRef = ref.payOutRef ?? this.byRequestId.get(ref.providerRequestId) ?? null;
-    const order = payOutRef ? this.orders.get(payOutRef) : undefined;
+    const payOutRef =
+      ref.payOutRef ?? (await this.store.get<string>(this.requestKey(ref.providerRequestId)));
+    const order = payOutRef ? await this.store.get<StubOrder>(this.orderKey(payOutRef)) : null;
 
     if (!order) {
       return {
@@ -166,22 +186,25 @@ export class StubPayOutAdapter implements PayOutProvider {
     const threshold = order.scenario === STUB_SCENARIO.PAYOUT_TIMEOUT ? 3 : 2;
     if (order.status === 'PENDING' && order.polls >= threshold) {
       order.status = 'SUCCESS';
-      order.settledAt = new Date();
+      order.settledAt = new Date().toISOString();
     }
+    await this.store.set(this.orderKey(order.payOutRef), order);
 
     return {
       payOutRef: order.payOutRef,
       status: order.status,
       failureCode: order.failureCode,
       message: null,
-      settledAt: order.settledAt,
+      settledAt: order.settledAt ? new Date(order.settledAt) : null,
     };
   }
 
   /** A generous notional float, so dev is not blocked by a liquidity check. */
   async getFloatBalance(): Promise<{ xofUnits: bigint; asOf: Date }> {
-    const committed = [...this.orders.values()].reduce((sum, o) => sum + o.amountXofUnits, 0n);
-    return { xofUnits: 500_000_000n - committed, asOf: new Date() };
+    // A fixed notional float. Tracking commitments here would need a scan over Redis
+    // keys, and the ledger PREFUND_FLOAT balance is the figure the engine actually
+    // checks; this value only feeds the treasury comparison.
+    return { xofUnits: 500_000_000n, asOf: new Date() };
   }
 
   verifyWebhook(
